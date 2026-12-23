@@ -1,5 +1,4 @@
 import { fileURLToPath } from 'url';
-import { writeFile } from 'node:fs/promises';
 import { run } from 'aoc-copilot';
 
 async function solve(
@@ -9,51 +8,132 @@ async function solve(
     additionalInfo?: { [key: string]: string } // Additional info for some puzzles with multiple examples
 ): Promise<number | bigint | string> {
 
-    const instructions = new Map(inputs.map(line => line.split(" is ") as [string, string]));
+    type BasicLoc = {
+        id: string;
+        kind: "at" | "between" | "from" | "opposite";
+    }
 
-    const cache: Map<string, [number, number]> = new Map();
-    function locationOf(id: string): [number, number] {
-        let hit = cache.get(id);
-        if (!hit) {
-            const loc = instructions.get(id);
-            if (!loc) throw new Error("No instructions");
-            if (loc.includes("between")) {
-                const { a, b } = loc.match(/between (?<a>.+) and (?<b>.+)/)!.groups! as { a: string, b: string };
-                const [ax, ay] = locationOf(a);
-                const [bx, by] = locationOf(b);
-                hit = [Math.min(ax, bx) + Math.abs(ax - bx) / 2, Math.min(ay, by) + Math.abs(ay - by) / 2];
-            } else {
-                const [x, y] = loc.match(/-?\d+/g)!.map(v => Number(v)) as [number, number];
-                if (loc.includes("at")) {
-                    hit = [x, y];
-                } else {
-                    const refId = loc.slice(loc.indexOf("from") + 5);
-                    const [rx, ry] = locationOf(refId);
-                    hit = [x + rx, y + ry];
+    type At = BasicLoc & {
+        kind: "at";
+        x: number;
+        y: number;
+    }
+
+    type Between = BasicLoc & {
+        kind: "between";
+        between: string;
+        and: string;
+    }
+
+    type From = BasicLoc & {
+        kind: "from";
+        dx: number;
+        dy: number;
+        refId: string;
+    }
+
+    type Opposite = BasicLoc & {
+        kind: "opposite";
+        middle: string;
+        far: string;
+    }
+
+    type Location = At | Between | From | Opposite;
+
+    function getOrInsert<K, V>(map: Map<K, V>, key: K, defaultValue: V): V {
+        const value = map.get(key);
+        if (value) {
+            return value;
+        } else {
+            map.set(key, defaultValue);
+            return defaultValue;
+        }
+    }
+
+    // Build a cross-reference of location IDs and their definitions (some have multiple)
+    const xrefs: Map<string, Location[]> = new Map();
+    inputs.forEach(input => {
+
+        const [id = "", a = "", b = "", c = "", d = ""] = input.split(/ is \+?| and |,\+?|\s/);
+
+        const idLocs = getOrInsert(xrefs, id, []);
+
+        if (a === "at") {
+            idLocs.push({ id, kind: "at", x: Number(b), y: Number(c) });
+        } else if (a === "between") {
+            idLocs.push({ id, kind: "between", between: b, and: c });
+            const bLocs = getOrInsert(xrefs, b, []);
+            bLocs.push({ id: b, kind: "opposite", middle: id, far: c });
+            const cLocs = getOrInsert(xrefs, c, []);
+            cLocs.push({ id: c, kind: "opposite", middle: id, far: b });
+        } else if (c === "from") {
+            idLocs.push({ id, kind: "from", dx: Number(a), dy: Number(b), refId: d });
+            const refLocs = getOrInsert(xrefs, d, []);
+            refLocs.push({ id: d, kind: "from", dx: -Number(a), dy: -Number(b), refId: id });
+        }
+
+    });
+
+    // When a location has multiple "between" definitions that share one reference
+    // point then the other two must be at the same coordinates
+    function fromify(idA: string, idB: string) {
+        const locsA = xrefs.get(idA)!;
+        if (!locsA.some(loc => loc.id === idA && loc.kind === "from" && loc.dx === 0 && loc.dy === 0 && loc.refId === idB)) {
+            locsA.push({ id: idA, kind: "from", dx: 0, dy: 0, refId: idB });
+        }
+        const locsB = xrefs.get(idB)!;
+        if (!locsB.some(loc => loc.id === idB && loc.kind === "from" && loc.dx === 0 && loc.dy === 0 && loc.refId === idA)) {
+            locsB.push({ id: idB, kind: "from", dx: 0, dy: 0, refId: idA });
+        }
+    }
+
+    xrefs.forEach(locs => {
+        locs.sort((a, b) => a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0);
+        const originalLength = locs.length;
+        for (let i = 0; i < originalLength; i++) {
+            for (let j = i + 1; j < originalLength && locs[j]!.id === locs[i]!.id; j++) {
+                const loci = locs[i]!;
+                const locj = locs[j]!;
+                if (loci.kind === "between" && locj.kind === "between") {
+                    if (loci.between === locj.between) fromify(loci.and, locj.and);
+                    else if (loci.between === locj.and) fromify(loci.and, locj.between);
+                    else if (loci.and === locj.between) fromify(loci.between, locj.and);
+                    else if (loci.and === locj.and) fromify(loci.between, locj.between);
                 }
             }
-            cache.set(id, hit);
         }
-        return hit;
+    });
+
+    function find(id: string, history: string[]): [number, number] {
+        for (let loc of xrefs.get(id)!) {
+            if (!history.includes(loc.id)) {
+                if (loc.kind === "at") return [loc.x, loc.y];
+                else if (loc.kind === "between") {
+                    try {
+                        const [ax, ay] = find(loc.between, history.concat(id));
+                        const [bx, by] = find(loc.and, history.concat(id));
+                        return [ax + (bx - ax) / 2, ay + (by - ay) / 2];
+                    } catch (error) { }
+                } else if (loc.kind === "from") {
+                    try {
+                        const [rx, ry] = find(loc.refId, history.concat(id));
+                        return [rx + loc.dx, ry + loc.dy];
+                    } catch (error) { }
+                } else if (loc.kind === "opposite") {
+                    try {
+                        const [ax, ay] = find(loc.middle, history.concat(id));
+                        const [bx, by] = find(loc.far, history.concat(id));
+                        return [2 * ax - bx, 2 * ay - by];
+                    } catch (error) { }
+                }
+            }
+        }
+        throw new Error(`Can't find location with ID ${id}`);
     }
 
-    if (part === 2) {
-        instructions.forEach((v, id) => {
-            try {
-                locationOf(id);
-            } catch (err) { }
-        });
-        // 1. Tried sorting them all by Y then X values to see if they formed a giant "X" shape and took the middle
-        // from the list but that was wrong (and the list had an even number).
-        // 2. Tried finding the ID with the greatest X value but that wasn't it either.
-        const giantX = cache.values().reduce((max, [x, y]) => x > max[0] ? [x, y] : max, [-Infinity, -Infinity]);
-        // const sorted = [...cache.values()].sort(([ax, ay], [bx, by]) => ay === by ? ax - bx : ay - by);
-        // const X = sorted[Math.floor(sorted.length / 2)]!;
-        return giantX.join(",");
-    }
 
-    let answer = locationOf("SHOVEL").join(",");
-    return answer;
+    const [x, y] = find(part === 1 ? "SHOVEL" : "X", []);
+    return `${x},${y}`;
 
 }
 
