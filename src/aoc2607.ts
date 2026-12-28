@@ -1,5 +1,105 @@
 import { fileURLToPath } from 'url';
 import { run } from 'aoc-copilot';
+import { Matrix, SingularValueDecomposition } from 'ml-matrix';
+
+function solveWithMatrix(inputs: string[], solveFor: string): string {
+    type Equation = {
+        terms: [name: string, coefficient: number][];
+        x: number;
+        y: number;
+    };
+
+    const equations: Equation[] = inputs
+        .filter(line => line.trim().length > 0)
+        .map(line => {
+            let match = /^([A-Z]+) is at ([+-]?\d+),([+-]?\d+)$/.exec(line);
+            if (match) {
+                return {
+                    terms: [[match[1]!, 1]],
+                    x: Number(match[2]),
+                    y: Number(match[3]),
+                };
+            }
+
+            match = /^([A-Z]+) is ([+-]?\d+),([+-]?\d+) from ([A-Z]+)$/.exec(line);
+            if (match) {
+                return {
+                    terms: [[match[1]!, 1], [match[4]!, -1]],
+                    x: Number(match[2]),
+                    y: Number(match[3]),
+                };
+            }
+
+            match = /^([A-Z]+) is between ([A-Z]+) and ([A-Z]+)$/.exec(line);
+            if (match) {
+                return {
+                    terms: [[match[1]!, 2], [match[2]!, -1], [match[3]!, -1]],
+                    x: 0,
+                    y: 0,
+                };
+            }
+
+            throw new Error(`Unrecognized instruction: ${line}`);
+        });
+
+    // Each name gets a column; each instruction gets a row.
+    const names = [...new Set(
+        equations.flatMap(eq => eq.terms.map(([name]) => name))
+    )];
+    const column = new Map(names.map((name, i) => [name, i]));
+
+    const a = Matrix.zeros(equations.length, names.length);
+    const b = Matrix.zeros(equations.length, 2);
+
+    for (const [row, equation] of equations.entries()) {
+        for (const [name, coefficient] of equation.terms) {
+            const col = column.get(name)!;
+            a.set(row, col, a.get(row, col) + coefficient);
+        }
+        b.set(row, 0, equation.x);
+        b.set(row, 1, equation.y);
+    }
+
+    const xColumn = column.get(solveFor);
+    if (xColumn === undefined) throw new Error(`No location named ${solveFor}`);
+
+    // Find a combination of equations that isolates X.
+    const transposed = a.transpose();
+    const target = Matrix.zeros(names.length, 1);
+    target.set(xColumn, 0, 1);
+
+    const svd = new SingularValueDecomposition(transposed);
+    const weights = svd.solve(target);
+
+    const isolationError = Matrix.sub(
+        transposed.mmul(weights),
+        target
+    ).abs().max();
+
+    if (isolationError > 1e-8) {
+        throw new Error('Could not establish a unique X coordinate');
+    }
+
+    // Check that the original equations can be satisfied.
+    const candidate = svd.inverse().transpose().mmul(b);
+    const equationError = Matrix.sub(a.mmul(candidate), b).abs().max();
+
+    if (equationError > 1e-6) {
+        throw new Error(`Equations could not be satisfied: ${equationError}`);
+    }
+
+    const result = weights.transpose().mmul(b);
+    const x = result.get(0, 0);
+    const y = result.get(0, 1);
+
+    // This input's answer is very close to integer coordinates.
+    if (Math.abs(x - Math.round(x)) > 1e-5 ||
+        Math.abs(y - Math.round(y)) > 1e-5) {
+        throw new Error(`Result is not close to integer coordinates: ${x},${y}`);
+    }
+
+    return `${Math.round(x)},${Math.round(y)}`;
+}
 
 async function solve(
     inputs: string[], // Contents of the example or actual inputs
@@ -8,132 +108,8 @@ async function solve(
     additionalInfo?: { [key: string]: string } // Additional info for some puzzles with multiple examples
 ): Promise<number | bigint | string> {
 
-    type BasicLoc = {
-        id: string;
-        kind: "at" | "between" | "from" | "opposite";
-    }
-
-    type At = BasicLoc & {
-        kind: "at";
-        x: number;
-        y: number;
-    }
-
-    type Between = BasicLoc & {
-        kind: "between";
-        between: string;
-        and: string;
-    }
-
-    type From = BasicLoc & {
-        kind: "from";
-        dx: number;
-        dy: number;
-        refId: string;
-    }
-
-    type Opposite = BasicLoc & {
-        kind: "opposite";
-        middle: string;
-        far: string;
-    }
-
-    type Location = At | Between | From | Opposite;
-
-    function getOrInsert<K, V>(map: Map<K, V>, key: K, defaultValue: V): V {
-        const value = map.get(key);
-        if (value) {
-            return value;
-        } else {
-            map.set(key, defaultValue);
-            return defaultValue;
-        }
-    }
-
-    // Build a cross-reference of location IDs and their definitions (some have multiple)
-    const xrefs: Map<string, Location[]> = new Map();
-    inputs.forEach(input => {
-
-        const [id = "", a = "", b = "", c = "", d = ""] = input.split(/ is \+?| and |,\+?|\s/);
-
-        const idLocs = getOrInsert(xrefs, id, []);
-
-        if (a === "at") {
-            idLocs.push({ id, kind: "at", x: Number(b), y: Number(c) });
-        } else if (a === "between") {
-            idLocs.push({ id, kind: "between", between: b, and: c });
-            const bLocs = getOrInsert(xrefs, b, []);
-            bLocs.push({ id: b, kind: "opposite", middle: id, far: c });
-            const cLocs = getOrInsert(xrefs, c, []);
-            cLocs.push({ id: c, kind: "opposite", middle: id, far: b });
-        } else if (c === "from") {
-            idLocs.push({ id, kind: "from", dx: Number(a), dy: Number(b), refId: d });
-            const refLocs = getOrInsert(xrefs, d, []);
-            refLocs.push({ id: d, kind: "from", dx: -Number(a), dy: -Number(b), refId: id });
-        }
-
-    });
-
-    // When a location has multiple "between" definitions that share one reference
-    // point then the other two must be at the same coordinates
-    function fromify(idA: string, idB: string) {
-        const locsA = xrefs.get(idA)!;
-        if (!locsA.some(loc => loc.id === idA && loc.kind === "from" && loc.dx === 0 && loc.dy === 0 && loc.refId === idB)) {
-            locsA.push({ id: idA, kind: "from", dx: 0, dy: 0, refId: idB });
-        }
-        const locsB = xrefs.get(idB)!;
-        if (!locsB.some(loc => loc.id === idB && loc.kind === "from" && loc.dx === 0 && loc.dy === 0 && loc.refId === idA)) {
-            locsB.push({ id: idB, kind: "from", dx: 0, dy: 0, refId: idA });
-        }
-    }
-
-    xrefs.forEach(locs => {
-        locs.sort((a, b) => a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0);
-        const originalLength = locs.length;
-        for (let i = 0; i < originalLength; i++) {
-            for (let j = i + 1; j < originalLength && locs[j]!.id === locs[i]!.id; j++) {
-                const loci = locs[i]!;
-                const locj = locs[j]!;
-                if (loci.kind === "between" && locj.kind === "between") {
-                    if (loci.between === locj.between) fromify(loci.and, locj.and);
-                    else if (loci.between === locj.and) fromify(loci.and, locj.between);
-                    else if (loci.and === locj.between) fromify(loci.between, locj.and);
-                    else if (loci.and === locj.and) fromify(loci.between, locj.between);
-                }
-            }
-        }
-    });
-
-    function find(id: string, history: string[]): [number, number] {
-        for (let loc of xrefs.get(id)!) {
-            if (!history.includes(loc.id)) {
-                if (loc.kind === "at") return [loc.x, loc.y];
-                else if (loc.kind === "between") {
-                    try {
-                        const [ax, ay] = find(loc.between, history.concat(id));
-                        const [bx, by] = find(loc.and, history.concat(id));
-                        return [ax + (bx - ax) / 2, ay + (by - ay) / 2];
-                    } catch (error) { }
-                } else if (loc.kind === "from") {
-                    try {
-                        const [rx, ry] = find(loc.refId, history.concat(id));
-                        return [rx + loc.dx, ry + loc.dy];
-                    } catch (error) { }
-                } else if (loc.kind === "opposite") {
-                    try {
-                        const [ax, ay] = find(loc.middle, history.concat(id));
-                        const [bx, by] = find(loc.far, history.concat(id));
-                        return [2 * ax - bx, 2 * ay - by];
-                    } catch (error) { }
-                }
-            }
-        }
-        throw new Error(`Can't find location with ID ${id}`);
-    }
-
-
-    const [x, y] = find(part === 1 ? "SHOVEL" : "X", []);
-    return `${x},${y}`;
+    const answer = solveWithMatrix(inputs, part === 1 ? "SHOVEL" : "X");
+    return answer;
 
 }
 

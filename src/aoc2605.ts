@@ -49,7 +49,7 @@ async function solve(
             if (!numbers.includes(display)) {
                 numbers.push(display);
             }
-            if (presses < 3 || part === 2) {
+            if (presses < 3) { // || part === 2) {
                 for (let nextButton of buttons) {
                     recurse(display, presses + 1, nextButton, button);
                 }
@@ -65,4 +65,4 @@ async function solve(
 
 }
 
-run(fileURLToPath(import.meta.url), solve, { onlyPart: 2, skipTests: true });
+run(fileURLToPath(import.meta.url), solve, true);

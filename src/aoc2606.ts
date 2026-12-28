@@ -165,4 +165,4 @@ async function solve(
 
 }
 
-run(fileURLToPath(import.meta.url), solve);
+run(fileURLToPath(import.meta.url), solve, true);
